@@ -99,9 +99,6 @@ namespace Zenject
 #if UNITY_EDITOR
         void OnEditorPlayModeChanged(PlayModeStateChange obj)
         {
-            if (!EditorSettings.enterPlayModeOptionsEnabled)
-                return;
-
             // If Scene Reload is enabled, we don't need to reset instance fields.
             if ((EditorSettings.enterPlayModeOptions & EnterPlayModeOptions.DisableSceneReload) == 0)
                 return;
@@ -289,8 +286,10 @@ namespace Zenject
             // TODO: Consider changing this
             // Maybe ZenjectBinding could add itself to a registry class on Awake/OnEnable
             // then we could avoid calling the slow Resources.FindObjectsOfTypeAll here
-#if UNITY_2020_1_OR_NEWER
-            foreach (var binding in FindObjectsOfType<ZenjectBinding>(true))
+#if UNITY_6000_5_OR_NEWER
+            foreach (var binding in FindObjectsByType<ZenjectBinding>(FindObjectsInactive.Include))
+#elif UNITY_2022_2_OR_NEWER
+            foreach (var binding in FindObjectsByType<ZenjectBinding>(FindObjectsInactive.Include, FindObjectsSortMode.None))
 #else
             foreach (var binding in Resources.FindObjectsOfTypeAll<ZenjectBinding>())
 #endif
