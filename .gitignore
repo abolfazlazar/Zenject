@@ -18,3 +18,7 @@ project_root_marker
 
 # Added by Mathijs:
 .DS_Store
+
+# Source generator build output
+/NonUnityBuild/Zenject-SourceGenerator/bin/
+/NonUnityBuild/Zenject-SourceGenerator/obj/
