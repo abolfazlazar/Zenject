@@ -1,11 +1,16 @@
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using Microsoft.CodeAnalysis;
 
 namespace Zenject.SourceGeneration
 {
     internal static class CodeEmitter
     {
+        // Name of the part the generator adds to a partial type. The info lives inside the type,
+        // so the generated code can reach private and protected members.
+        public const string NestedInfoClassName = "__ZenInjectInfoGenerated";
+
         public static string Emit(IReadOnlyList<TypeModel> models)
         {
             var builder = new StringBuilder();
@@ -15,41 +20,131 @@ namespace Zenject.SourceGeneration
             builder.AppendLine("namespace Zenject.Generated");
             builder.AppendLine("{");
 
-            for (var i = 0; i < models.Count; i++)
+            foreach (var model in models)
             {
-                EmitType(builder, models[i]);
+                if (!model.IsPartial)
+                {
+                    AppendIndented(builder, BuildInfoClass(model, model.ClassName), "    ");
+                }
             }
 
             EmitRegistry(builder, models);
             builder.AppendLine("}");
+
+            foreach (var model in models)
+            {
+                if (model.IsPartial)
+                {
+                    EmitPartialType(builder, model);
+                }
+            }
+
             return builder.ToString();
         }
 
-        static void EmitType(StringBuilder builder, TypeModel model)
+        static string BuildInfoClass(TypeModel model, string className)
         {
-            builder.AppendLine("    internal static class " + model.ClassName);
+            var builder = new StringBuilder();
+            builder.AppendLine("internal static class " + className);
+            builder.AppendLine("{");
+            builder.AppendLine("    static global::Zenject.InjectTypeInfo _info;");
+            builder.AppendLine();
+            builder.AppendLine("    public static global::Zenject.InjectTypeInfo Get()");
             builder.AppendLine("    {");
-            builder.AppendLine("        static global::Zenject.InjectTypeInfo _info;");
-            builder.AppendLine();
-            builder.AppendLine("        public static global::Zenject.InjectTypeInfo Get()");
+            builder.AppendLine("        if (_info != null)");
             builder.AppendLine("        {");
-            builder.AppendLine("            if (_info != null)");
-            builder.AppendLine("            {");
-            builder.AppendLine("                return _info;");
-            builder.AppendLine("            }");
-            builder.AppendLine();
-            builder.AppendLine("            _info = new global::Zenject.InjectTypeInfo(");
-            builder.AppendLine("                typeof(" + model.FullName + "),");
-            builder.AppendLine("                new global::Zenject.InjectTypeInfo.InjectConstructorInfo(");
-            builder.AppendLine("                    " + (model.FactoryExpression ?? "null") + ",");
-            builder.AppendLine("                    " + EmitParameterArray(model.ConstructorParameters) + "),");
-            builder.AppendLine("                " + EmitMethods(model) + ",");
-            builder.AppendLine("                " + EmitMembers(model) + ");");
-            builder.AppendLine();
             builder.AppendLine("            return _info;");
             builder.AppendLine("        }");
-            builder.AppendLine("    }");
             builder.AppendLine();
+            builder.AppendLine("        _info = new global::Zenject.InjectTypeInfo(");
+            builder.AppendLine("            typeof(" + model.FullName + "),");
+            builder.AppendLine("            new global::Zenject.InjectTypeInfo.InjectConstructorInfo(");
+            builder.AppendLine("                " + (model.FactoryExpression ?? "null") + ",");
+            builder.AppendLine("                " + EmitParameterArray(model.ConstructorParameters) + "),");
+            builder.AppendLine("            " + EmitMethods(model) + ",");
+            builder.AppendLine("            " + EmitMembers(model) + ");");
+            builder.AppendLine();
+            builder.AppendLine("        return _info;");
+            builder.AppendLine("    }");
+            builder.AppendLine("}");
+            return builder.ToString();
+        }
+
+        // Adds one more part to the user's type: the type contains the info class, so private
+        // and protected members resolve without reflection.
+        static void EmitPartialType(StringBuilder builder, TypeModel model)
+        {
+            var indent = "";
+            var namespaces = GetNamespaceParts(model.Symbol);
+            var containingTypes = GetContainingTypeNames(model.Symbol);
+
+            foreach (var part in namespaces)
+            {
+                builder.AppendLine(indent + "namespace " + part);
+                builder.AppendLine(indent + "{");
+                indent += "    ";
+            }
+
+            foreach (var name in containingTypes)
+            {
+                builder.AppendLine(indent + "partial class " + name);
+                builder.AppendLine(indent + "{");
+                indent += "    ";
+            }
+
+            builder.AppendLine(indent + "partial class " + model.Symbol.Name);
+            builder.AppendLine(indent + "{");
+            AppendIndented(builder, BuildInfoClass(model, NestedInfoClassName), indent + "    ");
+            builder.AppendLine(indent + "}");
+
+            for (var i = 0; i < namespaces.Count + containingTypes.Count; i++)
+            {
+                indent = indent.Substring(0, indent.Length - 4);
+                builder.AppendLine(indent + "}");
+            }
+        }
+
+        static List<string> GetNamespaceParts(INamedTypeSymbol type)
+        {
+            var parts = new List<string>();
+            var name = type.ContainingNamespace == null || type.ContainingNamespace.IsGlobalNamespace
+                ? ""
+                : type.ContainingNamespace.ToDisplayString();
+
+            if (name.Length == 0)
+            {
+                return parts;
+            }
+
+            parts.AddRange(name.Split('.'));
+            return parts;
+        }
+
+        static List<string> GetContainingTypeNames(INamedTypeSymbol type)
+        {
+            var names = new List<string>();
+
+            for (var containing = type.ContainingType; containing != null; containing = containing.ContainingType)
+            {
+                names.Insert(0, containing.Name);
+            }
+
+            return names;
+        }
+
+        static void AppendIndented(StringBuilder builder, string text, string indent)
+        {
+            var lines = text.Replace("\r\n", "\n").Split('\n');
+
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (i == lines.Length - 1 && lines[i].Length == 0)
+                {
+                    break;
+                }
+
+                builder.AppendLine(lines[i].Length == 0 ? "" : indent + lines[i]);
+            }
         }
 
         static string EmitMethods(TypeModel model)
@@ -61,17 +156,17 @@ namespace Zenject.SourceGeneration
 
             var builder = new StringBuilder();
             builder.AppendLine("new global::Zenject.InjectTypeInfo.InjectMethodInfo[]");
-            builder.AppendLine("                {");
+            builder.AppendLine("    {");
 
             foreach (var method in model.Methods)
             {
-                builder.AppendLine("                    new global::Zenject.InjectTypeInfo.InjectMethodInfo(");
-                builder.AppendLine("                        (obj, args) => ((" + model.FullName + ")obj)." + method.InvokeExpression + ",");
-                builder.AppendLine("                        " + EmitParameterArray(method.Parameters) + ",");
-                builder.AppendLine("                        " + Quote(method.Name) + "),");
+                builder.AppendLine("        new global::Zenject.InjectTypeInfo.InjectMethodInfo(");
+                builder.AppendLine("            (obj, args) => ((" + model.FullName + ")obj)." + method.InvokeExpression + ",");
+                builder.AppendLine("            " + EmitParameterArray(method.Parameters) + ",");
+                builder.AppendLine("            " + Quote(method.Name) + "),");
             }
 
-            builder.AppendLine("                }");
+            builder.AppendLine("    }");
             return builder.ToString().TrimEnd();
         }
 
@@ -84,16 +179,16 @@ namespace Zenject.SourceGeneration
 
             var builder = new StringBuilder();
             builder.AppendLine("new global::Zenject.InjectTypeInfo.InjectMemberInfo[]");
-            builder.AppendLine("                {");
+            builder.AppendLine("    {");
 
             foreach (var member in model.Members)
             {
-                builder.AppendLine("                    new global::Zenject.InjectTypeInfo.InjectMemberInfo(");
-                builder.AppendLine("                        (obj, value) => ((" + model.FullName + ")obj)" + member.SetterBody + ",");
-                builder.AppendLine("                        " + EmitInjectableInfo(member.Info) + "),");
+                builder.AppendLine("        new global::Zenject.InjectTypeInfo.InjectMemberInfo(");
+                builder.AppendLine("            (obj, value) => ((" + model.FullName + ")obj)" + member.SetterBody + ",");
+                builder.AppendLine("            " + EmitInjectableInfo(member.Info) + "),");
             }
 
-            builder.AppendLine("                }");
+            builder.AppendLine("    }");
             return builder.ToString().TrimEnd();
         }
 
@@ -142,7 +237,7 @@ namespace Zenject.SourceGeneration
 
             foreach (var model in models)
             {
-                builder.AppendLine("                { typeof(" + model.FullName + "), " + model.ClassName + ".Get },");
+                builder.AppendLine("                { typeof(" + model.FullName + "), " + model.GetterExpression + " },");
             }
 
             builder.AppendLine("            };");

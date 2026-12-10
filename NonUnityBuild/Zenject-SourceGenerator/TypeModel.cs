@@ -9,6 +9,11 @@ namespace Zenject.SourceGeneration
         public INamedTypeSymbol Symbol;
         public string FullName;
         public string ClassName;
+
+        // True when the analyzed type is declared partial. The generated info then lives inside
+        // the type itself, so it can reach private and protected members.
+        public bool IsPartial;
+        public string GetterExpression;      // registry entry that returns the InjectTypeInfo
         public string FactoryExpression; // null when the type has no constructor factory
         public List<ParameterModel> ConstructorParameters = new List<ParameterModel>();
         public List<MethodModel> Methods = new List<MethodModel>();

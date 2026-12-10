@@ -9,7 +9,8 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace Zenject.SourceGeneration
 {
     // Turns an [Inject] type into a TypeModel. Returns null when the type must stay on the
-    // runtime reflection path (private members, several constructors, structs, and so on).
+    // runtime reflection path (several constructors, structs, and so on). Private and protected
+    // members are supported when the type is declared partial.
     internal sealed class InjectTypeAnalyzer
     {
         const string AnySource = "global::Zenject.InjectSources.Any";
@@ -36,11 +37,12 @@ namespace Zenject.SourceGeneration
                 return null;
             }
 
+            var isPartial = IsPartialType(type);
             var fields = new List<MemberModel>();
             var properties = new List<MemberModel>();
             var methods = new List<MethodModel>();
 
-            if (!TryAnalyzeMembers(type, fields, properties, methods))
+            if (!TryAnalyzeMembers(type, isPartial, fields, properties, methods))
             {
                 return null;
             }
@@ -49,9 +51,10 @@ namespace Zenject.SourceGeneration
             {
                 Symbol = type,
                 FullName = type.ToDisplayString(TypeFormat),
+                IsPartial = isPartial,
             };
 
-            if (!TryAnalyzeConstructor(type, model))
+            if (!TryAnalyzeConstructor(type, isPartial, model))
             {
                 return null;
             }
@@ -73,7 +76,7 @@ namespace Zenject.SourceGeneration
 
         bool IsSupportedType(INamedTypeSymbol type)
         {
-            if (type.TypeKind != TypeKind.Class || type.IsStatic)
+            if (type.TypeKind != TypeKind.Class || type.IsStatic || type.IsRecord)
             {
                 return false;
             }
@@ -120,7 +123,44 @@ namespace Zenject.SourceGeneration
             return false;
         }
 
-        bool TryAnalyzeConstructor(INamedTypeSymbol type, TypeModel model)
+        // Returns true when every declaration of the type, and of the types that contain it, has
+        // the partial modifier. The generated code is then added as one more part of the type.
+        static bool IsPartialType(INamedTypeSymbol type)
+        {
+            if (type.IsRecord)
+            {
+                return false;
+            }
+
+            var references = type.DeclaringSyntaxReferences;
+
+            if (references.Length == 0)
+            {
+                return false;
+            }
+
+            foreach (var reference in references)
+            {
+                var declaration = reference.GetSyntax() as TypeDeclarationSyntax;
+
+                if (declaration == null || !declaration.Modifiers.Any(m => m.Text == "partial"))
+                {
+                    return false;
+                }
+            }
+
+            for (var containing = type.ContainingType; containing != null; containing = containing.ContainingType)
+            {
+                if (!IsPartialType(containing))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        bool TryAnalyzeConstructor(INamedTypeSymbol type, bool isPartial, TypeModel model)
         {
             if (type.IsAbstract)
             {
@@ -166,7 +206,8 @@ namespace Zenject.SourceGeneration
                 return true;
             }
 
-            if (!IsAccessible(selected.DeclaredAccessibility))
+            // A partial type can call its own private constructors from the generated part.
+            if (!isPartial && !IsAccessible(selected.DeclaredAccessibility))
             {
                 return false;
             }
@@ -194,6 +235,7 @@ namespace Zenject.SourceGeneration
 
         bool TryAnalyzeMembers(
             INamedTypeSymbol type,
+            bool isPartial,
             List<MemberModel> fields,
             List<MemberModel> properties,
             List<MethodModel> methods)
@@ -227,7 +269,12 @@ namespace Zenject.SourceGeneration
                         return false;
                     }
 
-                    if (!IsAccessible(field.DeclaredAccessibility) || !IsAccessibleType(field.Type))
+                    if (!isPartial && !IsAccessible(field.DeclaredAccessibility))
+                    {
+                        return false;
+                    }
+
+                    if (!IsAccessibleType(field.Type))
                     {
                         return false;
                     }
@@ -270,9 +317,14 @@ namespace Zenject.SourceGeneration
                         return false;
                     }
 
-                    if (!IsAccessible(property.DeclaredAccessibility)
-                        || !IsAccessible(property.SetMethod.DeclaredAccessibility)
-                        || !IsAccessibleType(property.Type))
+                    if (!isPartial
+                        && (!IsAccessible(property.DeclaredAccessibility)
+                            || !IsAccessible(property.SetMethod.DeclaredAccessibility)))
+                    {
+                        return false;
+                    }
+
+                    if (!IsAccessibleType(property.Type))
                     {
                         return false;
                     }
@@ -314,7 +366,7 @@ namespace Zenject.SourceGeneration
                 }
 
                 if (method.Arity != 0
-                    || !IsAccessible(method.DeclaredAccessibility)
+                    || (!isPartial && !IsAccessible(method.DeclaredAccessibility))
                     || !TryValidateInjectAttributeOnMethodOrConstructor(method))
                 {
                     return false;

@@ -65,7 +65,11 @@ namespace Zenject.SourceGeneration
 
             for (var i = 0; i < models.Count; i++)
             {
-                models[i].ClassName = "__ZenInjectInfo" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var model = models[i];
+                model.ClassName = "__ZenInjectInfo" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                model.GetterExpression = model.IsPartial
+                    ? model.FullName + "." + CodeEmitter.NestedInfoClassName + ".Get"
+                    : model.ClassName + ".Get";
             }
 
             var source = CodeEmitter.Emit(models);
