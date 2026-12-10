@@ -27,6 +27,7 @@ namespace Zenject.Internal
             }
             
             _disabledIndestructibleGameObject = null;
+            _componentBufferPool.Clear();
         }
 #endif
         // Due to the way that Unity overrides the Equals operator,
@@ -125,25 +126,25 @@ namespace Zenject.Internal
             }
         }
 
-        // Call this before calling GetInjectableMonoBehavioursUnderGameObject to ensure that the StateMachineBehaviour's
-        // also get injected properly
         // The StateMachineBehaviour's cannot be retrieved until after the Start() method so we
         // need to use ZenjectStateMachineBehaviourAutoInjecter to do the injection at that
         // time for us
+        // Note: the GetInjectableMonoBehaviours* methods below do this too, in the same walk of
+        // the hierarchy, so you only need to call this for a subtree you do not search
         public static void AddStateMachineBehaviourAutoInjectersUnderGameObject(GameObject root)
         {
 #if ZEN_INTERNAL_PROFILING
             using (ProfileTimers.CreateTimedBlock("Searching Hierarchy"))
 #endif
             {
-                var animators = root.GetComponentsInChildren<Animator>(true);
-
-                foreach (var animator in animators)
+                BeginSearch();
+                try
                 {
-                    if (animator.gameObject.GetComponent<ZenjectStateMachineBehaviourAutoInjecter>() == null)
-                    {
-                        animator.gameObject.AddComponent<ZenjectStateMachineBehaviourAutoInjecter>();
-                    }
+                    SearchHierarchy(root, null);
+                }
+                finally
+                {
+                    EndSearch();
                 }
             }
         }
@@ -155,18 +156,28 @@ namespace Zenject.Internal
             using (ProfileTimers.CreateTimedBlock("Searching Hierarchy"))
 #endif
             {
-                foreach (var rootObj in GetRootGameObjects(scene))
+                BeginSearch();
+                try
                 {
-                    if (rootObj != null)
+                    foreach (var rootObj in GetRootGameObjects(scene))
                     {
-                        GetInjectableMonoBehavioursUnderGameObjectInternal(rootObj, monoBehaviours);
+                        if (rootObj != null)
+                        {
+                            SearchHierarchy(rootObj, monoBehaviours);
+                        }
                     }
+                }
+                finally
+                {
+                    EndSearch();
                 }
             }
         }
 
         // NOTE: This method will not return components that are within a GameObjectContext
         // It returns monobehaviours in a bottom-up order
+        // It also adds the state machine behaviour auto injecters in the same walk, so there is
+        // no need to call AddStateMachineBehaviourAutoInjectersUnderGameObject first
         public static void GetInjectableMonoBehavioursUnderGameObject(
             GameObject gameObject, List<MonoBehaviour> injectableComponents)
         {
@@ -174,11 +185,65 @@ namespace Zenject.Internal
             using (ProfileTimers.CreateTimedBlock("Searching Hierarchy"))
 #endif
             {
-                GetInjectableMonoBehavioursUnderGameObjectInternal(gameObject, injectableComponents);
+                BeginSearch();
+                try
+                {
+                    SearchHierarchy(gameObject, injectableComponents);
+                }
+                finally
+                {
+                    EndSearch();
+                }
             }
         }
 
-        static void GetInjectableMonoBehavioursUnderGameObjectInternal(
+        // The search reuses these lists instead of allocating a component array for every
+        // GameObject in the hierarchy. Each GameObject that is being searched takes one slot, so
+        // a search that starts inside another search cannot overwrite the lists of that search.
+        static readonly List<List<MonoBehaviour>> _componentBufferPool = new List<List<MonoBehaviour>>();
+        static int _componentBufferCursor;
+        static int _searchNesting;
+
+        static void BeginSearch()
+        {
+            if (_searchNesting++ == 0)
+            {
+                _componentBufferCursor = 0;
+            }
+        }
+
+        // The buffers are kept so that the next search does not allocate them again, but the
+        // component references are dropped so that the last scanned scene can be collected
+        static void EndSearch()
+        {
+            _searchNesting--;
+
+            if (_searchNesting != 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < _componentBufferPool.Count; i++)
+            {
+                _componentBufferPool[i].Clear();
+            }
+        }
+
+        static List<MonoBehaviour> GetComponentBuffer(int slot)
+        {
+            while (_componentBufferPool.Count <= slot)
+            {
+                _componentBufferPool.Add(new List<MonoBehaviour>());
+            }
+
+            var buffer = _componentBufferPool[slot];
+            buffer.Clear();
+            return buffer;
+        }
+
+        // Does both jobs in one walk of the hierarchy: it adds the state machine behaviour auto
+        // injecters, and, when injectableComponents is not null, it fills that list
+        static void SearchHierarchy(
             GameObject gameObject, List<MonoBehaviour> injectableComponents)
         {
             if (gameObject == null)
@@ -186,22 +251,69 @@ namespace Zenject.Internal
                 return;
             }
 
-            var monoBehaviours = gameObject.GetComponents<MonoBehaviour>();
+            var slot = _componentBufferCursor++;
 
-            for (int i = 0; i < monoBehaviours.Length; i++)
+            try
+            {
+                SearchHierarchyInternal(gameObject, slot, injectableComponents);
+            }
+            finally
+            {
+                _componentBufferCursor = slot;
+            }
+        }
+
+        static void SearchHierarchyInternal(
+            GameObject gameObject, int slot, List<MonoBehaviour> injectableComponents)
+        {
+            var monoBehaviours = GetComponentBuffer(slot);
+            gameObject.GetComponents(monoBehaviours);
+
+            var hasAnimator = false;
+            var hasAutoInjecter = false;
+            MonoBehaviour gameObjectContext = null;
+
+            for (int i = 0; i < monoBehaviours.Count; i++)
             {
                 var monoBehaviour = monoBehaviours[i];
 
                 // Can be null for broken component references
-                if (monoBehaviour != null
-                        && monoBehaviour.GetType().DerivesFromOrEqual<GameObjectContext>())
+                if (monoBehaviour == null)
                 {
-                    // Need to make sure we don't inject on any MonoBehaviour's that are below a GameObjectContext
-                    // Since that is the responsibility of the GameObjectContext
-                    // BUT we do want to inject on the GameObjectContext itself
-                    injectableComponents.Add(monoBehaviour);
-                    return;
+                    continue;
                 }
+
+                if (monoBehaviour is Animator)
+                {
+                    hasAnimator = true;
+                }
+                else if (monoBehaviour is ZenjectStateMachineBehaviourAutoInjecter)
+                {
+                    hasAutoInjecter = true;
+                }
+                else if (gameObjectContext == null
+                         && monoBehaviour.GetType().DerivesFromOrEqual<GameObjectContext>())
+                {
+                    gameObjectContext = monoBehaviour;
+                }
+            }
+
+            if (hasAnimator && !hasAutoInjecter)
+            {
+                gameObject.AddComponent<ZenjectStateMachineBehaviourAutoInjecter>();
+            }
+
+            if (gameObjectContext != null)
+            {
+                // Need to make sure we don't inject on any MonoBehaviour's that are below a GameObjectContext
+                // Since that is the responsibility of the GameObjectContext
+                // BUT we do want to inject on the GameObjectContext itself
+                if (injectableComponents != null)
+                {
+                    injectableComponents.Add(gameObjectContext);
+                }
+
+                return;
             }
 
             // Recurse first so it adds components bottom up though it shouldn't really matter much
@@ -212,11 +324,16 @@ namespace Zenject.Internal
 
                 if (child != null)
                 {
-                    GetInjectableMonoBehavioursUnderGameObjectInternal(child.gameObject, injectableComponents);
+                    SearchHierarchy(child.gameObject, injectableComponents);
                 }
             }
 
-            for (int i = 0; i < monoBehaviours.Length; i++)
+            if (injectableComponents == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < monoBehaviours.Count; i++)
             {
                 var monoBehaviour = monoBehaviours[i];
 
